@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from gittool.backend import discover_submodules, find_stale_submodule_entries
+from gittool.backend import GitToolError, discover_submodules, find_stale_submodule_entries
 from gittool.config import (
     load_repositories, load_repository_entries, save_repository_entries,
 )
@@ -183,6 +183,20 @@ class RealSubmoduleTests(unittest.TestCase):
             if not catalog.has(child):
                 catalog.add(child, parent)
         self.assertIn(self.child.resolve(), catalog.paths)
+
+    def test_transient_git_error_does_not_prune_initialized_submodule(self) -> None:
+        from unittest.mock import patch
+
+        # Even if the parent scan succeeds, a temporarily inaccessible Git
+        # executable or permission failure cannot invalidate the cached entry.
+        self.assertTrue((self.child / ".git").exists())
+        with patch(
+            "gittool.backend.normalize_repository",
+            side_effect=GitToolError("Zeitüberschreitung bei git rev-parse"),
+        ):
+            self.assertEqual(find_stale_submodule_entries(
+                [self.child], [], [self.parent],
+            ), [])
 
     def test_failed_parent_scan_never_clears_cached_submodules(self) -> None:
         # Do not infer invalidity if Git was temporarily inaccessible.
