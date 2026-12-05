@@ -32,7 +32,8 @@ except ImportError as exc:
 from .app_icon import application_icon
 from .backend import (
     GitToolError, PullOutcome, PullPreview, RepositoryState,
-    discover_repositories, discover_submodules, inspect_repository,
+    discover_repositories, discover_submodules, find_stale_submodule_entries,
+    inspect_repository,
     normalize_repository, prepare_pull, pull_repository,
 )
 from .config import default_config_path, load_repository_entries, save_repository_entries
@@ -517,24 +518,38 @@ class GitToolWindow(QMainWindow):
         """Run read-only Gitlink discovery outside the GUI/main worker queue."""
         if not roots:
             return
+        saved_children = [
+            entry.path for entry in self.catalog.entries if entry.parent is not None
+        ]
         try:
-            self.submodule_executor.submit(self._discover_submodules_worker, list(roots))
+            self.submodule_executor.submit(
+                self._discover_submodules_worker, list(roots), saved_children,
+            )
         except RuntimeError as exc:
             self._log(f"Submodule-Prüfung konnte nicht gestartet werden: {exc}")
 
-    def _discover_submodules_worker(self, roots: list[Path]) -> None:
+    def _discover_submodules_worker(
+        self, roots: list[Path], saved_children: list[Path],
+    ) -> None:
         discovered: list[tuple[Path, Path]] = []
         errors: list[str] = []
+        scanned_roots: list[Path] = []
         for root in roots:
             try:
                 discovered.extend(discover_submodules(root))
+                scanned_roots.append(root)
             except (GitToolError, OSError) as exc:
                 errors.append(f"{root}: {exc}")
-        self.events.submodules.emit((discovered, errors))
+        stale = find_stale_submodule_entries(
+            saved_children, discovered, scanned_roots,
+        )
+        self.events.submodules.emit((discovered, errors, stale))
 
-    def _on_submodules(self, report: tuple[list[tuple[Path, Path]], list[str]]) -> None:
-        """Batch all discovered links into one tree rebuild and one save."""
-        discovered, errors = report
+    def _on_submodules(
+        self, report: tuple[list[tuple[Path, Path]], list[str], list[Path]],
+    ) -> None:
+        """Reconcile newly added and now-invalid submodules; save once."""
+        discovered, errors, stale = report
         changed = 0
         for child, parent in discovered:
             if not self.catalog.has(parent):
@@ -544,10 +559,23 @@ class GitToolWindow(QMainWindow):
                 changed += 1
             elif self.catalog.attach(child, parent):
                 changed += 1
-        if changed:
+        removed = self.catalog.prune_stale_submodules(stale)
+        for path in removed:
+            self.states.pop(str(path), None)
+            self.errors.pop(str(path), None)
+        if changed or removed:
             self._rebuild_tree()
             self._save()
+        if changed:
             self._log(f"Submodule-Erkennung: {changed} neue/zugeordnete Einträge.")
+        for path in removed:
+            self._log(
+                f"Submodul {path} wird von Git nicht mehr als eigenständiges "
+                "Repository erkannt und wurde nur aus der GitTool-Liste entfernt "
+                "(keine Dateien gelöscht). Bei geänderter URL im Hauptrepository "
+                "'git submodule sync --recursive' und anschließend "
+                "'git submodule update --init --recursive' ausführen."
+            )
         for error in errors:
             self._log(f"Submodule-Prüfung: {error}")
 
