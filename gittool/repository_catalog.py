@@ -133,6 +133,34 @@ class RepositoryCatalog:
         self.entries = [entry for entry in self.entries if path_key(entry.path) not in keys]
         return removed
 
+    def prune_stale_submodules(self, candidates: Iterable[Path]) -> list[Path]:
+        """Forget invalid cached child entries, never touch their worktrees.
+
+        Explicitly added root repositories are protected. If an invalid parent
+        has valid descendants, keep the descendants as independent root entries
+        instead of silently deleting them along with the parent.
+        """
+        requested = {path_key(Path(path)) for path in candidates}
+        removed_keys = {
+            path_key(entry.path) for entry in self.entries
+            if entry.parent is not None and path_key(entry.path) in requested
+        }
+        if not removed_keys:
+            return []
+        removed: list[Path] = []
+        kept: list[RepositoryEntry] = []
+        for entry in self.entries:
+            if path_key(entry.path) in removed_keys:
+                removed.append(entry.path)
+                continue
+            parent = entry.parent
+            if parent is not None and path_key(parent) in removed_keys:
+                parent = None  # Preserve separately initialized descendants.
+            kept.append(RepositoryEntry(entry.path, parent))
+        self.entries = kept
+        self._rebuild(self._ordered_groups())
+        return removed
+
     def move(self, path: Path, direction: int) -> bool:
         """Move one sibling position; a parent carries its full subtree."""
         entry = self.find(path)
