@@ -176,6 +176,17 @@ class StatusColorTests(unittest.TestCase):
                 with patch("gittool.app.save_repository_entries"):
                     application._move_selected(1)
                 self.assertEqual(application.repositories, [second, path, child])
+
+                # A formerly initialized submodule can lose its .git file
+                # after deinit/reconfiguration. Only its cached GUI entry
+                # may disappear; locally generated files must survive.
+                child.mkdir(parents=True)
+                (child / "keep.pdf").write_bytes(b"untouched")
+                with patch("gittool.app.save_repository_entries"):
+                    application._event("submodules", ([], [], [child]))
+                self.assertEqual(application.repositories, [second, path])
+                self.assertNotIn(str(child), application.widgets)
+                self.assertEqual((child / "keep.pdf").read_bytes(), b"untouched")
         finally:
             if application.window is not None:
                 application.window.close()
