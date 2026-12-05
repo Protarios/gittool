@@ -221,6 +221,29 @@ class QtGuiTests(unittest.TestCase):
         self.assertEqual(self.window.repositories, [sibling, parent, child])
         self.assertEqual(self.window.catalog.find(child).parent, parent)
 
+    def test_startup_reconciles_invalid_saved_submodule_without_deleting_files(self) -> None:
+        parent = self.path / "main"
+        child = parent / "IOTLab"
+        child.mkdir(parents=True)
+        (child / "keep.pdf").write_bytes(b"local PDF")
+        self.window._register_repository(parent, persist=False, discover=False)
+        self.window.catalog.add(child, parent)
+        self.window._rebuild_tree()
+        with patch("gittool.app.save_repository_entries"):
+            self.window._on_submodules(([], [], [child]))
+        self.assertEqual(self.window.repositories, [parent])
+        self.assertNotIn(str(child), self.window.items)
+        self.assertEqual((child / "keep.pdf").read_bytes(), b"local PDF")
+
+    def test_startup_keeps_valid_or_new_submodules_in_report(self) -> None:
+        parent = self.path / "main"
+        child = parent / "IOTLab"
+        self.window._register_repository(parent, persist=False, discover=False)
+        with patch("gittool.app.save_repository_entries"):
+            self.window._on_submodules(([(child, parent)], [], []))
+        self.assertEqual(self.window.catalog.find(child).parent, parent)
+        self.assertIn(str(child), self.window.items)
+
     def test_startup_does_not_start_git_or_rebuild_for_every_saved_entry(self) -> None:
         parents = [self.path.parent / f"saved-{index}" for index in range(12)]
         entries = [RepositoryEntry(path) for path in parents]
