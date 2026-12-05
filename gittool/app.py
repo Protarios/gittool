@@ -32,8 +32,7 @@ except ImportError as exc:
 from .app_icon import application_icon
 from .backend import (
     GitToolError, PullOutcome, PullPreview, RepositoryState,
-    discover_repositories, discover_repository_children, discover_submodules,
-    inspect_repository,
+    discover_repositories, discover_submodules, inspect_repository,
     normalize_repository, prepare_pull, pull_repository,
 )
 from .config import default_config_path, load_repository_entries, save_repository_entries
@@ -65,7 +64,6 @@ class WorkerEvents(QObject):
     error = Signal(object, str)
     scan = Signal(object)
     submodules = Signal(object)
-    check_discovery = Signal(object)
     pull_review = Signal(object)
     finished = Signal()
 
@@ -88,7 +86,6 @@ class GitToolWindow(QMainWindow):
         self.events.error.connect(self._on_error)
         self.events.scan.connect(self._on_scan)
         self.events.submodules.connect(self._on_submodules)
-        self.events.check_discovery.connect(self._on_check_discovery)
         self.events.pull_review.connect(self._on_pull_review)
         self.events.finished.connect(self._on_finished)
         self.busy = False
@@ -293,7 +290,7 @@ class GitToolWindow(QMainWindow):
             changed = self.catalog.attach(path, parent) or changed
         if discover:
             try:
-                descendants = discover_repository_children(path)
+                descendants = discover_submodules(path)
             except GitToolError as exc:
                 descendants = []
                 self._log(f"Submodule konnten nicht geprüft werden ({path}): {exc}")
@@ -530,24 +527,13 @@ class GitToolWindow(QMainWindow):
         errors: list[str] = []
         for root in roots:
             try:
-                discovered.extend(discover_repository_children(root))
+                discovered.extend(discover_submodules(root))
             except (GitToolError, OSError) as exc:
                 errors.append(f"{root}: {exc}")
         self.events.submodules.emit((discovered, errors))
 
-    def _on_check_discovery(
-        self, report: tuple[list[tuple[Path, Path]], list[str], int],
-    ) -> None:
-        """Add newly found children before their status results arrive."""
-        relations, errors, total = report
-        self._on_submodules((relations, errors))
-        if self.busy:
-            self.total = total
-            self.progress.setRange(0, total)
-            self.activity.setText(f"Prüfung: {self.completed} / {total}")
-
     def _on_submodules(self, report: tuple[list[tuple[Path, Path]], list[str]]) -> None:
-        """Batch new submodules/nested repositories into one rebuild and save."""
+        """Batch all discovered links into one tree rebuild and one save."""
         discovered, errors = report
         changed = 0
         for child, parent in discovered:
@@ -561,9 +547,9 @@ class GitToolWindow(QMainWindow):
         if changed:
             self._rebuild_tree()
             self._save()
-            self._log(f"Repository-Erkennung: {changed} neue/zugeordnete Unter-Repositories.")
+            self._log(f"Submodule-Erkennung: {changed} neue/zugeordnete Einträge.")
         for error in errors:
-            self._log(f"Repository-Erkennung: {error}")
+            self._log(f"Submodule-Prüfung: {error}")
 
     def _save(self) -> None:
         try:
@@ -602,32 +588,10 @@ class GitToolWindow(QMainWindow):
                 except Exception as exc:
                     self.events.error.emit(paths[0], str(exc))
             elif operation in ("check", "quick_check"):
-                # Re-discover initialized Gitlinks and nested worktrees on
-                # EVERY check, not just when a repository is added.
-                relations: list[tuple[Path, Path]] = []
-                errors: list[str] = []
-                # A child selected along with its parent needs no second scan.
-                roots = [
-                    path for path in paths
-                    if not any(
-                        path != other and path.is_relative_to(other)
-                        for other in paths
-                    )
-                ]
-                for root in roots:
-                    try:
-                        relations.extend(discover_repository_children(root))
-                    except (GitToolError, OSError) as exc:
-                        errors.append(f"{root}: {exc}")
-                check_paths = list(dict.fromkeys(
-                    [*paths, *(child for child, _parent in relations)]
-                ))
-                # The UI must add the new rows and update the progress total
-                # before the worker emits the first status for those rows.
-                self.events.check_discovery.emit(
-                    (relations, errors, len(check_paths)),
-                )
-                workers = min(4, len(check_paths))
+                # Only independent read/fetch checks run concurrently. Pulls
+                # remain sequential because gittyup's ff-only environment is
+                # process-wide and order/consistency must not be compromised.
+                workers = min(4, len(paths))
                 with ThreadPoolExecutor(
                     max_workers=workers, thread_name_prefix="gittool-check",
                 ) as pool:
@@ -635,7 +599,7 @@ class GitToolWindow(QMainWindow):
                         pool.submit(
                             inspect_repository, path, fetch=operation == "check",
                         ): path
-                        for path in check_paths
+                        for path in paths
                     }
                     for future in as_completed(jobs):
                         path = jobs[future]
