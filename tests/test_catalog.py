@@ -172,8 +172,8 @@ class RealSubmoduleTests(unittest.TestCase):
             [self.child], discovered, [self.parent],
         )
         self.assertEqual(stale, [self.child.resolve()])
-        self.assertEqual(catalog.prune_stale_submodules(stale), [self.child])
-        self.assertEqual(catalog.paths, [self.parent])
+        self.assertEqual(catalog.prune_stale_submodules(stale), [self.child.resolve()])
+        self.assertEqual(catalog.paths, [self.parent.resolve()])
         # GitTool never runs an initialization as a side effect of discovery.
         self.assertFalse((self.child / ".git").exists())
         git(self.parent, "submodule", "update", "--init", "--recursive")
