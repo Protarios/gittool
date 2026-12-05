@@ -32,7 +32,8 @@ except (ImportError, ValueError) as exc:
 
 from .backend import (
     GitToolError, PullOutcome, PullPreview, RepositoryState,
-    discover_repositories, discover_submodules, inspect_repository,
+    discover_repositories, discover_submodules, find_stale_submodule_entries,
+    inspect_repository,
     normalize_repository, prepare_pull, pull_repository,
 )
 from .config import default_config_path, load_repository_entries, save_repository_entries
@@ -581,22 +582,32 @@ class GitToolApp(Adw.Application):
     def _schedule_submodule_scan(self, roots: list[Path]) -> None:
         if not roots or self.closing:
             return
+        saved_children = [
+            entry.path for entry in self.catalog.entries if entry.parent is not None
+        ]
         try:
             self.submodule_executor.submit(
-                self._discover_submodules_worker, list(roots),
+                self._discover_submodules_worker, list(roots), saved_children,
             )
         except RuntimeError as exc:
             self._log(f"Submodul-Prüfung konnte nicht gestartet werden: {exc}")
 
-    def _discover_submodules_worker(self, roots: list[Path]) -> None:
+    def _discover_submodules_worker(
+        self, roots: list[Path], saved_children: list[Path],
+    ) -> None:
         discovered: list[tuple[Path, Path]] = []
         errors: list[str] = []
+        scanned_roots: list[Path] = []
         for root in roots:
             try:
                 discovered.extend(discover_submodules(root))
+                scanned_roots.append(root)
             except (GitToolError, OSError) as exc:
                 errors.append(f"{root}: {exc}")
-        self._emit("submodules", (discovered, errors))
+        stale = find_stale_submodule_entries(
+            saved_children, discovered, scanned_roots,
+        )
+        self._emit("submodules", (discovered, errors, stale))
 
     def _show_pull_review(self, request: PullReviewRequest) -> None:
         """Native nonblocking GTK dialog; worker resumes on explicit response."""
@@ -663,7 +674,7 @@ class GitToolApp(Adw.Application):
         if kind == "pull_review":
             self._show_pull_review(payload)
         elif kind == "submodules":
-            discovered, errors = payload
+            discovered, errors, stale = payload
             changed = 0
             for child, parent in discovered:
                 if not self.catalog.has(parent):
@@ -673,10 +684,29 @@ class GitToolApp(Adw.Application):
                     changed += 1
                 elif self.catalog.attach(child, parent):
                     changed += 1
-            if changed:
+            removed = self.catalog.prune_stale_submodules(stale)
+            for path in removed:
+                key = str(path)
+                self.states.pop(key, None)
+                self.errors.pop(key, None)
+                row_info = self.widgets.pop(key, None)
+                if row_info is not None:
+                    row = row_info[0]
+                    self.row_paths.pop(row.get_name(), None)
+                    self.listbox.remove(row)
+            if changed or removed:
                 self._sync_rows()
                 self._save()
+            if changed:
                 self._log(f"Submodule: {changed} neue/zugeordnete Einträge.")
+            for path in removed:
+                self._log(
+                    f"Submodul {path} wird nicht mehr als eigenständiges "
+                    "Git-Repository erkannt; nur aus GitTool-Liste entfernt "
+                    "(keine Dateien gelöscht). Bei geänderter URL: "
+                    "'git submodule sync --recursive' und "
+                    "'git submodule update --init --recursive' im Hauptrepo."
+                )
             for error in errors:
                 self._log(f"Submodul-Prüfung: {error}")
         elif kind == "status":
