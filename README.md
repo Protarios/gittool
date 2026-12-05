@@ -157,9 +157,27 @@ beim **Laden der gespeicherten Liste** erkennt GitTool die *initialisierten*
 Git-Submodule über die Gitlinks des Git-Index, rekursiv einschließlich
 verschachtelter Submodule. Diese erhalten einen expliziten Parent und
 werden unter dem jeweiligen Hauptrepository angezeigt.
+Beim Programmstart gleicht GitTool die gespeicherten Submodule außerdem mit
+den tatsächlich **initialisierten Git-Worktrees** ab. Ein früher eingetragenes
+Submodul, das Git inzwischen nur noch als Verzeichnis des Hauptrepositories
+erkennt, wird aus der *GitTool-Liste* entfernt; lokale Dateien und Git-Daten
+bleiben unverändert. Weiterhin gültige eigenständige Repositories und gültige
+verschachtelte Submodule bleiben erhalten. Schlägt die Prüfung eines
+Hauptrepositories fehl, werden dessen gespeicherte Submodule nicht entfernt.
+
 Submodule mit noch nicht ausgechecktem Worktree werden **nicht** automatisch
-geklont oder initialisiert; dazu muss zunächst manuell
-`git submodule update --init --recursive` ausgeführt werden.
+geklont oder initialisiert. Nach einer Änderung der URL in `.gitmodules`
+muss im **Hauptrepository** die neue URL zuerst in die lokale Konfiguration
+übernommen und das Submodul gegebenenfalls initialisiert werden:
+
+~~~bash
+git submodule sync --recursive
+git submodule update --init --recursive
+~~~
+
+Diese Befehle führt GitTool absichtlich nicht automatisch aus. Die URL-Änderung
+allein erzeugt noch keinen gültigen Git-Worktree; ein erneuter GitTool-Start
+erfasst den anschließend initialisierten Stand.
 Ein Submodul in **detached HEAD** wird zwar angezeigt und geprüft,
 aber nicht automatisch gepullt.
 
