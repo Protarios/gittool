@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from gittool.backend import discover_submodules
+from gittool.backend import discover_submodules, find_stale_submodule_entries
 from gittool.config import (
     load_repositories, load_repository_entries, save_repository_entries,
 )
@@ -72,6 +72,24 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(catalog.paths, [self.b])
         self.assertEqual((self.child / "keep.txt").read_text(), "keep")
 
+    def test_prune_invalid_child_preserves_descendants_and_disk_contents(self) -> None:
+        catalog = RepositoryCatalog([
+            RepositoryEntry(self.a),
+            RepositoryEntry(self.child, self.a),
+            RepositoryEntry(self.grandchild, self.child),
+            RepositoryEntry(self.b),
+        ])
+        self.child.mkdir(parents=True)
+        (self.child / "keep.txt").write_text("local data", encoding="utf-8")
+        # Only cached child entries are removed; the valid grandchild is
+        # preserved as an independent root, not cascaded away.
+        removed = catalog.prune_stale_submodules([self.a, self.child])
+        self.assertEqual(removed, [self.child])
+        self.assertEqual(catalog.paths, [self.a, self.b, self.grandchild])
+        self.assertIsNone(catalog.find(self.grandchild).parent)
+        self.assertEqual((self.child / "keep.txt").read_text(), "local data")
+        self.assertFalse(catalog.prune_stale_submodules([self.child]))
+
     def test_config_migrates_v1_and_roundtrips_order_and_parents(self) -> None:
         config = self.home / "config" / "repositories.json"
         config.parent.mkdir()
@@ -129,6 +147,56 @@ class RealSubmoduleTests(unittest.TestCase):
         ])
         self.assertTrue((self.child / ".git").is_file())
         self.assertTrue((self.nested / ".git").is_file())
+
+    def test_url_change_does_not_hide_initialized_submodule(self) -> None:
+        # A change in .gitmodules does NOT itself remove a working submodule.
+        git(self.parent, "config", "-f", ".gitmodules",
+            "submodule.modules/child.url", str(self.grand_source))
+        self.assertEqual(
+            discover_submodules(self.parent),
+            [(self.child.resolve(), self.parent.resolve())],
+        )
+        self.assertEqual(find_stale_submodule_entries(
+            [self.child], discover_submodules(self.parent), [self.parent],
+        ), [])
+
+    def test_uninitialized_submodule_is_pruned_and_later_rediscovered(self) -> None:
+        catalog = RepositoryCatalog([
+            RepositoryEntry(self.parent),
+            RepositoryEntry(self.child, self.parent),
+        ])
+        git(self.parent, "submodule", "deinit", "-f", "--", "modules/child")
+        discovered = discover_submodules(self.parent)
+        self.assertEqual(discovered, [])
+        stale = find_stale_submodule_entries(
+            [self.child], discovered, [self.parent],
+        )
+        self.assertEqual(stale, [self.child.resolve()])
+        self.assertEqual(catalog.prune_stale_submodules(stale), [self.child])
+        self.assertEqual(catalog.paths, [self.parent])
+        # GitTool never runs an initialization as a side effect of discovery.
+        self.assertFalse((self.child / ".git").exists())
+        git(self.parent, "submodule", "update", "--init", "--recursive")
+        refreshed = discover_submodules(self.parent)
+        self.assertIn((self.child.resolve(), self.parent.resolve()), refreshed)
+        for child, parent in refreshed:
+            if not catalog.has(child):
+                catalog.add(child, parent)
+        self.assertIn(self.child.resolve(), catalog.paths)
+
+    def test_failed_parent_scan_never_clears_cached_submodules(self) -> None:
+        # Do not infer invalidity if Git was temporarily inaccessible.
+        self.assertEqual(find_stale_submodule_entries(
+            [self.child], [], [],
+        ), [])
+
+    def test_valid_independent_repository_is_preserved(self) -> None:
+        independent = self.parent / "other-repository"
+        independent.mkdir()
+        git(independent, "init", "-b", "main")
+        self.assertEqual(find_stale_submodule_entries(
+            [independent], discover_submodules(self.parent), [self.parent],
+        ), [])
 
     def test_does_not_initialize_missing_submodules(self) -> None:
         self.assertFalse((self.nested / ".git").exists())
