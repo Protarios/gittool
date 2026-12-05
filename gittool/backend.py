@@ -556,8 +556,16 @@ def find_stale_submodule_entries(
         if marker.is_file() or marker.is_dir():
             try:
                 normalize_repository(path)
-            except (GitToolError, OSError):
-                pass
+            except GitToolError as exc:
+                # A nested folder resolving to its parent is definitively no
+                # longer an independent worktree. A transient Git error,
+                # timeout or missing executable is NOT evidence to prune it.
+                if not str(exc).startswith(
+                    "Bitte Repository-Stammordner auswählen:"
+                ):
+                    continue
+            except OSError:
+                continue
             else:
                 continue  # Still a valid standalone Git repository.
         stale.append(path)
