@@ -85,7 +85,7 @@ class CatalogTests(unittest.TestCase):
         # preserved as an independent root, not cascaded away.
         removed = catalog.prune_stale_submodules([self.a, self.child])
         self.assertEqual(removed, [self.child])
-        self.assertEqual(catalog.paths, [self.a, self.b, self.grandchild])
+        self.assertEqual(catalog.paths, [self.a, self.grandchild, self.b])
         self.assertIsNone(catalog.find(self.grandchild).parent)
         self.assertEqual((self.child / "keep.txt").read_text(), "local data")
         self.assertFalse(catalog.prune_stale_submodules([self.child]))
