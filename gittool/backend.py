@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from gittyup import git_operations, scanner
 
@@ -531,3 +531,34 @@ def discover_submodules(root: str | Path) -> list[tuple[Path, Path]]:
 
     descend(root)
     return found
+
+
+def find_stale_submodule_entries(
+    saved_children: Iterable[Path],
+    discovered: Iterable[tuple[Path, Path]],
+    successfully_scanned_roots: Iterable[Path],
+) -> list[Path]:
+    """Identify saved submodules that are no longer independent Git worktrees.
+
+    Only act on children below a successfully scanned parent. Never remove a
+    directory or change .gitmodules: this checks GitTool's cached list only.
+    Valid standalone repositories are preserved even if no longer Gitlinks.
+    """
+    initialized = {Path(child).resolve() for child, _ in discovered}
+    roots = [Path(root).resolve() for root in successfully_scanned_roots]
+    stale: list[Path] = []
+    for path in dict.fromkeys(Path(child).resolve() for child in saved_children):
+        if path in initialized or not any(
+            path != root and path.is_relative_to(root) for root in roots
+        ):
+            continue
+        marker = path / ".git"
+        if marker.is_file() or marker.is_dir():
+            try:
+                normalize_repository(path)
+            except (GitToolError, OSError):
+                pass
+            else:
+                continue  # Still a valid standalone Git repository.
+        stale.append(path)
+    return stale
