@@ -33,7 +33,7 @@ except (ImportError, ValueError) as exc:
 from .backend import (
     GitToolError, PullOutcome, PullPreview, RepositoryState,
     discover_repositories, discover_submodules, find_stale_submodule_entries,
-    inspect_repository,
+    initialize_submodule, inspect_repository, uninitialized_submodule_state,
     normalize_repository, prepare_pull, pull_repository,
 )
 from .config import default_config_path, load_repository_entries, save_repository_entries
@@ -163,6 +163,14 @@ class GitToolApp(Adw.Application):
         self.summary.add_css_class("title-3")
         self.summary.set_hexpand(True)
         intro.append(self.summary)
+        self.initialize_button = Gtk.Button(label="Submodul initialisieren")
+        self.initialize_button.set_tooltip_text(
+            "Ausgewählte nicht initialisierte Submodule nach Bestätigung auschecken."
+        )
+        self.initialize_button.connect("clicked", lambda *_: self._initialize_selected())
+        self.buttons.append(self.initialize_button)
+        self.initialize_button.set_sensitive(False)
+        intro.append(self.initialize_button)
         self.search = Gtk.SearchEntry(placeholder_text="Repository, Pfad oder Status suchen")
         self.search.set_width_chars(31)
         self.search.connect("search-changed", lambda *_: self.listbox.invalidate_filter())
@@ -285,6 +293,7 @@ class GitToolApp(Adw.Application):
         row.set_tooltip_text(str(path))
         checkbox = Gtk.CheckButton()
         checkbox.set_tooltip_text("Repository für Aktionen auswählen")
+        checkbox.connect("toggled", lambda *_: self._refresh_initialize_button())
         row.add_prefix(checkbox)
 
         indicator = Gtk.Box()
@@ -331,6 +340,7 @@ class GitToolApp(Adw.Application):
             self.listbox.insert(row, index)
         self.listbox.invalidate_filter()
         self._update_summary()
+        self._refresh_initialize_button()
 
     def _register_repository(
         self, path: Path, *, parent: Path | None = None,
@@ -386,8 +396,11 @@ class GitToolApp(Adw.Application):
             self.states[key] = state
             branch = state.branch or "–"
             upstream = state.upstream or "–"
-            details.set_text(f"{branch}  →  {upstream}    ↑ {state.ahead}   ↓ {state.behind}"
-                             + ("    ● lokal geändert" if state.dirty else ""))
+            if state.status == "Nicht initialisiert":
+                details.set_text("Gitlink vorhanden · nicht initialisiert")
+            else:
+                details.set_text(f"{branch}  →  {upstream}    ↑ {state.ahead}   ↓ {state.behind}"
+                                 + ("    ● lokal geändert" if state.dirty else ""))
             details.set_tooltip_text(
                 f"Branch: {branch}\nUpstream: {upstream}\nAhead: {state.ahead} / Behind: {state.behind}\n{detail}"
             )
@@ -396,6 +409,7 @@ class GitToolApp(Adw.Application):
             self.errors[key] = detail
         self.listbox.invalidate_filter()
         self._update_summary()
+        self._refresh_initialize_button()
 
     def _add_entered_path(self) -> None:
         value = self.path_entry.get_text().strip().strip('"')
@@ -460,6 +474,50 @@ class GitToolApp(Adw.Application):
         for path in self.repositories:
             self.widgets[str(path)][1].set_active(not all_selected)
         self.select_button.set_label("Alle auswählen" if all_selected else "Auswahl aufheben")
+
+    def _refresh_initialize_button(self) -> None:
+        if not hasattr(self, "initialize_button"):
+            return
+        selected = self._selected_paths() if hasattr(self, "widgets") else []
+        self.initialize_button.set_sensitive(
+            not self.busy and any(
+                self.states.get(str(path)) is not None
+                and self.states[str(path)].status == "Nicht initialisiert"
+                for path in selected
+            )
+        )
+
+    def _initialize_selected(self) -> None:
+        selected = [
+            path for path in self._selected_paths()
+            if self.states.get(str(path)) is not None
+            and self.states[str(path)].status == "Nicht initialisiert"
+        ]
+        if self.busy or not selected:
+            return
+        preview = "\n".join(str(path) for path in selected[:8])
+        if len(selected) > 8:
+            preview += f"\n… und {len(selected) - 8} weitere"
+        dialog = Adw.MessageDialog.new(
+            self.window, "Submodule initialisieren?",
+            f"{len(selected)} ausgewählte Submodule:\n\n{preview}\n\n"
+            "GitTool übernimmt deren URLs aus .gitmodules und führt gezielt "
+            "'git submodule update --init' aus. Das kann Netzwerkzugriff "
+            "und Änderungen an der lokalen Git-Konfiguration erfordern. "
+            "Nicht leere Verzeichnisse werden nicht überschrieben.",
+        )
+        dialog.add_response("cancel", "Abbrechen")
+        dialog.set_close_response("cancel")
+        dialog.add_response("init", "Initialisieren")
+        dialog.set_response_appearance("init", Adw.ResponseAppearance.SUGGESTED)
+
+        def decided(message: Adw.MessageDialog, response: str) -> None:
+            message.destroy()
+            if response == "init":
+                self._start("init", list(selected))
+
+        dialog.connect("response", decided)
+        dialog.present()
 
     def _remove_selected(self) -> None:
         selected = self._selected_paths()
@@ -550,6 +608,12 @@ class GitToolApp(Adw.Application):
                             self._emit("status", job.result())
                         except Exception as exc:
                             self._emit("error", (path, str(exc)))
+            elif operation == "init":
+                for path in paths:
+                    try:
+                        self._emit("status", initialize_submodule(path))
+                    except Exception as exc:
+                        self._emit("error", (path, str(exc)))
             elif operation == "pull":
                 for path in paths:
                     try:
@@ -684,6 +748,16 @@ class GitToolApp(Adw.Application):
                     changed += 1
                 elif self.catalog.attach(child, parent):
                     changed += 1
+            status_changed = False
+            uninitialized: list[tuple[Path, Path]] = []
+            for child, parent in discovered:
+                key = str(child)
+                marker = child / ".git"
+                if not (marker.is_file() or marker.is_dir()):
+                    uninitialized.append((child, parent))
+                elif self.states.get(key) and self.states[key].status == "Nicht initialisiert":
+                    self.states.pop(key, None)
+                    status_changed = True
             removed = self.catalog.prune_stale_submodules(stale)
             for path in removed:
                 key = str(path)
@@ -694,9 +768,14 @@ class GitToolApp(Adw.Application):
                     row = row_info[0]
                     self.row_paths.pop(row.get_name(), None)
                     self.listbox.remove(row)
-            if changed or removed:
+            if changed or removed or status_changed:
                 self._sync_rows()
+            if changed or removed:
                 self._save()
+            for child, parent in uninitialized:
+                state = uninitialized_submodule_state(child, parent)
+                self._set_status(child, state.status, state.detail, state)
+            self._refresh_initialize_button()
             if changed:
                 self._log(f"Submodule: {changed} neue/zugeordnete Einträge.")
             for path in removed:
@@ -711,8 +790,15 @@ class GitToolApp(Adw.Application):
                 self._log(f"Submodul-Prüfung: {error}")
         elif kind == "status":
             state: RepositoryState = payload
+            previous = self.states.get(str(state.path))
             self._set_status(state.path, state.status, state.detail, state)
             self._log(f"{state.name}: {state.status} – {state.detail}")
+            if (
+                previous is not None and previous.status == "Nicht initialisiert"
+                and state.status != "Nicht initialisiert"
+            ):
+                self._log(f"Submodul initialisiert: {state.path}")
+                self._schedule_submodule_scan([state.path])
             self._advance()
         elif kind == "pull":
             outcome: PullOutcome = payload
@@ -749,6 +835,7 @@ class GitToolApp(Adw.Application):
                 button.set_sensitive(True)
             self.path_entry.set_sensitive(True)
             self.progress.set_text("Abgeschlossen")
+            self._refresh_initialize_button()
             self._log("--- Fertig ---")
         return False
 
@@ -768,6 +855,7 @@ class GitToolApp(Adw.Application):
                 "Lokale Änderungen", "Lokal geändert · Aktuell",
                 "Lokal geändert · Lokal voraus", "Nur lokal voraus",
                 "Kein Upstream", "Kein Remote", "Tracking-Ref fehlt",
+                "Nicht initialisiert",
             ) for key, s in self.states.items() if key not in self.errors
         )
         errors = sum(
