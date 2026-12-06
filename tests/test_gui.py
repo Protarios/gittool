@@ -180,6 +180,8 @@ class StatusColorTests(unittest.TestCase):
                 self.assertFalse(application.initialize_button.get_sensitive())
                 application.widgets[str(child)][1].set_active(True)
                 self.assertTrue(application.initialize_button.get_sensitive())
+                application.widgets[str(child)][1].set_active(False)
+                self.assertFalse(application.initialize_button.get_sensitive())
                 with patch("gittool.app.save_repository_entries"):
                     application._move_selected(1)
                 self.assertEqual(application.repositories, [second, path, child])
