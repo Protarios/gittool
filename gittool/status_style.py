@@ -20,5 +20,6 @@ def visual_status(status: str) -> tuple[str, str, str]:
         "Tracking-Ref fehlt": ("Tracking-Ref fehlt", "warn", "dialog-warning-symbolic"),
         "Fehler": ("Fehler", "error", "dialog-error-symbolic"),
         "Nicht geprüft": ("Nicht geprüft", "muted", "dialog-question-symbolic"),
+        "Nicht initialisiert": ("Nicht initialisiert", "warn", "dialog-warning-symbolic"),
     }
     return options.get(status, (status or "Unbekannt", "muted", "dialog-question-symbolic"))
