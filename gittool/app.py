@@ -33,7 +33,7 @@ from .app_icon import application_icon
 from .backend import (
     GitToolError, PullOutcome, PullPreview, RepositoryState,
     discover_repositories, discover_submodules, find_stale_submodule_entries,
-    inspect_repository,
+    initialize_submodule, inspect_repository, uninitialized_submodule_state,
     normalize_repository, prepare_pull, pull_repository,
 )
 from .config import default_config_path, load_repository_entries, save_repository_entries
@@ -184,6 +184,13 @@ class GitToolWindow(QMainWindow):
         self.summary = QLabel("0 Repositories")
         self.summary.setObjectName("summary")
         overview.addWidget(self.summary, 1)
+        self.initialize_button = self._button(
+            "Submodul initialisieren", self._initialize_selected,
+        )
+        self.initialize_button.setToolTip(
+            "Ausgewählte nicht initialisierte Git-Submodule erst nach Bestätigung auschecken."
+        )
+        overview.addWidget(self.initialize_button)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Suchen: Name, Pfad, Branch, Status …")
         self.search.setClearButtonEnabled(True)
@@ -347,11 +354,15 @@ class GitToolWindow(QMainWindow):
         self._update_summary()
 
     def _write_item_state(self, item: QTreeWidgetItem, state: RepositoryState) -> None:
-        item.setText(1, state.branch or "–")
-        item.setText(2, state.upstream or "–")
-        item.setText(3, "Geändert" if state.dirty else "Sauber")
-        item.setText(4, str(state.ahead))
-        item.setText(5, str(state.behind))
+        if state.status == "Nicht initialisiert":
+            for column in (1, 2, 3, 4, 5):
+                item.setText(column, "–")
+        else:
+            item.setText(1, state.branch or "–")
+            item.setText(2, state.upstream or "–")
+            item.setText(3, "Geändert" if state.dirty else "Sauber")
+            item.setText(4, str(state.ahead))
+            item.setText(5, str(state.behind))
         item.setToolTip(STATUS_COLUMN, state.detail)
         self._colorize(item, state.status)
 
@@ -389,6 +400,7 @@ class GitToolWindow(QMainWindow):
         self._write_item_state(item, state)
         self._filter_rows()
         self._update_summary()
+        self._refresh_buttons()
 
     def _filter_rows(self) -> None:
         query = self.search.text().strip().casefold()
@@ -447,6 +459,35 @@ class GitToolWindow(QMainWindow):
             if button.text() == "Auswahl entfernen":
                 button.setEnabled(any_selection)
                 break
+        self.initialize_button.setEnabled(any(
+            self.states.get(str(path)) is not None
+            and self.states[str(path)].status == "Nicht initialisiert"
+            for path in selected
+        ))
+
+    def _initialize_selected(self) -> None:
+        selected = [
+            path for path in self._selected_paths()
+            if self.states.get(str(path)) is not None
+            and self.states[str(path)].status == "Nicht initialisiert"
+        ]
+        if not selected or self.busy:
+            return
+        names = "\n".join(f"• {path}" for path in selected)
+        answer = QMessageBox.question(
+            self,
+            "Submodule initialisieren",
+            f"Die folgenden {len(selected)} Submodule initialisieren?\n\n"
+            f"{names}\n\n"
+            "GitTool synchronisiert die Submodule-URLs aus .gitmodules und "
+            "führt gezielt 'git submodule update --init' aus. Dabei können "
+            "Netzwerkdaten heruntergeladen und die lokale Git-Konfiguration "
+            "angepasst werden. Nicht leere Verzeichnisse werden nicht überschrieben.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start("init", selected)
 
     def _choose_folder(self, scan: bool) -> None:
         title = "Ordner mit Git-Repositories auswählen" if scan else "Git-Repository auswählen"
@@ -559,12 +600,28 @@ class GitToolWindow(QMainWindow):
                 changed += 1
             elif self.catalog.attach(child, parent):
                 changed += 1
+        # Gitlink entries remain visible even without a .git worktree.
+        status_changed = False
+        for child, parent in discovered:
+            key = str(child)
+            marker = child / ".git"
+            if not (marker.is_file() or marker.is_dir()):
+                new_state = uninitialized_submodule_state(child, parent)
+                if self.states.get(key) != new_state:
+                    self.states[key] = new_state
+                    self.errors.pop(key, None)
+                    status_changed = True
+            elif self.states.get(key) and self.states[key].status == "Nicht initialisiert":
+                self.states.pop(key, None)
+                status_changed = True
         removed = self.catalog.prune_stale_submodules(stale)
         for path in removed:
             self.states.pop(str(path), None)
             self.errors.pop(str(path), None)
-        if changed or removed:
+        if changed or removed or status_changed:
             self._rebuild_tree()
+            self._refresh_buttons()
+        if changed or removed:
             self._save()
         if changed:
             self._log(f"Submodule-Erkennung: {changed} neue/zugeordnete Einträge.")
@@ -635,6 +692,12 @@ class GitToolWindow(QMainWindow):
                             self.events.state.emit(future.result())
                         except Exception as exc:
                             self.events.error.emit(path, str(exc))
+            elif operation == "init":
+                for path in paths:
+                    try:
+                        self.events.state.emit(initialize_submodule(path))
+                    except Exception as exc:
+                        self.events.error.emit(path, str(exc))
             else:
                 for path in paths:
                     try:
@@ -734,8 +797,15 @@ class GitToolWindow(QMainWindow):
             request.complete.set()
 
     def _on_state(self, state: RepositoryState) -> None:
+        previous = self.states.get(str(state.path))
         self._display_state(state)
         self._log(f"{state.name}: {state.status} – {state.detail}")
+        if (
+            previous is not None and previous.status == "Nicht initialisiert"
+            and state.status != "Nicht initialisiert"
+        ):
+            self._log(f"Submodul initialisiert: {state.path}")
+            self._schedule_submodule_scan([state.path])
         self._advance()
 
     def _on_outcome(self, outcome: PullOutcome) -> None:
@@ -785,7 +855,7 @@ class GitToolWindow(QMainWindow):
     def _update_summary(self) -> None:
         current = sum(s.status == "Aktuell" for k, s in self.states.items() if k not in self.errors)
         behind = sum(s.status in ("Pull möglich", "Lokal geändert · Pull möglich") for k, s in self.states.items() if k not in self.errors)
-        warnings = sum(s.status in ("Lokale Änderungen", "Lokal geändert · Aktuell", "Lokal geändert · Lokal voraus", "Nur lokal voraus", "Kein Upstream", "Kein Remote", "Tracking-Ref fehlt")
+        warnings = sum(s.status in ("Lokale Änderungen", "Lokal geändert · Aktuell", "Lokal geändert · Lokal voraus", "Nur lokal voraus", "Kein Upstream", "Kein Remote", "Tracking-Ref fehlt", "Nicht initialisiert")
                        for k, s in self.states.items() if k not in self.errors)
         blocked = sum(s.status in ("Divergiert", "Detached HEAD")
                       for k, s in self.states.items() if k not in self.errors) + len(self.errors)
