@@ -25,6 +25,7 @@ class StatusColorTests(unittest.TestCase):
             "Detached HEAD": "error",
             "Fehler": "error",
             "Nicht geprüft": "muted",
+            "Nicht initialisiert": "warn",
         }
         for status, color in expected.items():
             with self.subTest(status=status):
@@ -173,6 +174,12 @@ class StatusColorTests(unittest.TestCase):
                 self.assertEqual(application.repositories, [path, child, second])
                 self.assertEqual(application.catalog.find(child).parent, path)
                 self.assertIn("Submodul", application.widgets[str(child)][0].get_subtitle())
+                application._event("submodules", ([(child, path)], [], []))
+                self.assertEqual(application.states[str(child)].status, "Nicht initialisiert")
+                self.assertEqual(application.widgets[str(child)][4].get_text(), "Nicht initialisiert")
+                self.assertFalse(application.initialize_button.get_sensitive())
+                application.widgets[str(child)][1].set_active(True)
+                self.assertTrue(application.initialize_button.get_sensitive())
                 with patch("gittool.app.save_repository_entries"):
                     application._move_selected(1)
                 self.assertEqual(application.repositories, [second, path, child])
