@@ -8,7 +8,10 @@ import subprocess
 import tempfile
 import unittest
 
-from gittool.backend import GitToolError, discover_submodules, find_stale_submodule_entries
+from gittool.backend import (
+    GitToolError, discover_submodules, find_stale_submodule_entries,
+    initialize_submodule, inspect_repository,
+)
 from gittool.config import (
     load_repositories, load_repository_entries, save_repository_entries,
 )
@@ -139,7 +142,11 @@ class RealSubmoduleTests(unittest.TestCase):
 
     def test_detects_only_initialized_submodules_and_correct_parent(self) -> None:
         # Adding a submodule does not automatically clone its nested submodules.
-        self.assertEqual(discover_submodules(self.parent), [(self.child.resolve(), self.parent.resolve())])
+        self.assertEqual(discover_submodules(self.parent), [
+            (self.child.resolve(), self.parent.resolve()),
+            (self.nested.resolve(), self.child.resolve()),
+        ])
+        self.assertEqual(inspect_repository(self.nested, fetch=False).status, "Nicht initialisiert")
         git(self.parent, "submodule", "update", "--init", "--recursive")
         self.assertEqual(discover_submodules(self.parent), [
             (self.child.resolve(), self.parent.resolve()),
@@ -154,35 +161,58 @@ class RealSubmoduleTests(unittest.TestCase):
             "submodule.modules/child.url", str(self.grand_source))
         self.assertEqual(
             discover_submodules(self.parent),
-            [(self.child.resolve(), self.parent.resolve())],
+            [
+                (self.child.resolve(), self.parent.resolve()),
+                (self.nested.resolve(), self.child.resolve()),
+            ],
         )
         self.assertEqual(find_stale_submodule_entries(
             [self.child], discover_submodules(self.parent), [self.parent],
         ), [])
 
-    def test_uninitialized_submodule_is_pruned_and_later_rediscovered(self) -> None:
+    def test_deinitialized_submodule_remains_visible_and_can_be_initialized(self) -> None:
+        from unittest.mock import patch
+
         catalog = RepositoryCatalog([
             RepositoryEntry(self.parent),
             RepositoryEntry(self.child, self.parent),
         ])
         git(self.parent, "submodule", "deinit", "-f", "--", "modules/child")
         discovered = discover_submodules(self.parent)
-        self.assertEqual(discovered, [])
+        self.assertEqual(discovered, [(self.child.resolve(), self.parent.resolve())])
         stale = find_stale_submodule_entries(
             [self.child], discovered, [self.parent],
         )
-        self.assertEqual(stale, [self.child.resolve()])
-        self.assertEqual(catalog.prune_stale_submodules(stale), [self.child.resolve()])
-        self.assertEqual(catalog.paths, [self.parent.resolve()])
-        # GitTool never runs an initialization as a side effect of discovery.
+        self.assertEqual(stale, [])
+        self.assertEqual(catalog.prune_stale_submodules(stale), [])
+        self.assertEqual(catalog.paths, [self.parent.resolve(), self.child.resolve()])
         self.assertFalse((self.child / ".git").exists())
-        git(self.parent, "submodule", "update", "--init", "--recursive")
-        refreshed = discover_submodules(self.parent)
-        self.assertIn((self.child.resolve(), self.parent.resolve()), refreshed)
-        for child, parent in refreshed:
-            if not catalog.has(child):
-                catalog.add(child, parent)
-        self.assertIn(self.child.resolve(), catalog.paths)
+        self.assertEqual(
+            inspect_repository(self.child, fetch=False).status,
+            "Nicht initialisiert",
+        )
+        # No Git state is changed by discovery or status inspection.
+        self.assertFalse((self.child / ".git").exists())
+
+        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+            state = initialize_submodule(self.child)
+        self.assertNotEqual(state.status, "Nicht initialisiert")
+        self.assertTrue((self.child / ".git").is_file())
+        self.assertEqual(catalog.paths, [self.parent.resolve(), self.child.resolve()])
+        self.assertEqual(discover_submodules(self.parent), [
+            (self.child.resolve(), self.parent.resolve()),
+            (self.nested.resolve(), self.child.resolve()),
+        ])
+
+    def test_uninitialized_submodule_with_local_files_is_not_overwritten(self) -> None:
+        git(self.parent, "submodule", "deinit", "-f", "--", "modules/child")
+        self.child.mkdir(parents=True, exist_ok=True)
+        local_file = self.child / "keep.pdf"
+        local_file.write_bytes(b"keep")
+        with self.assertRaisesRegex(GitToolError, "nicht leer"):
+            initialize_submodule(self.child)
+        self.assertEqual(local_file.read_bytes(), b"keep")
+        self.assertEqual(inspect_repository(self.child, fetch=False).status, "Nicht initialisiert")
 
     def test_transient_git_error_does_not_prune_initialized_submodule(self) -> None:
         from unittest.mock import patch
