@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 import shiboken6  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
 
 from gittool.app import GitToolWindow, PullReviewRequest  # noqa: E402
 from gittool.backend import LocalChange, PullPreview, RepositoryState  # noqa: E402
@@ -243,6 +243,28 @@ class QtGuiTests(unittest.TestCase):
             self.window._on_submodules(([(child, parent)], [], []))
         self.assertEqual(self.window.catalog.find(child).parent, parent)
         self.assertIn(str(child), self.window.items)
+        item = self.window.items[str(child)]
+        self.assertEqual(self.window.states[str(child)].status, "Nicht initialisiert")
+        self.assertIn("Nicht initialisiert", item.text(6))
+        self.assertEqual(item.text(4), "–")
+        self.assertEqual(item.text(5), "–")
+        item.setSelected(True)
+        self.window._refresh_buttons()
+        self.assertTrue(self.window.initialize_button.isEnabled())
+        with (
+            patch("gittool.app.QMessageBox.question",
+                  return_value=QMessageBox.StandardButton.No),
+            patch.object(self.window, "_start") as start,
+        ):
+            self.window._initialize_selected()
+            start.assert_not_called()
+        with (
+            patch("gittool.app.QMessageBox.question",
+                  return_value=QMessageBox.StandardButton.Yes),
+            patch.object(self.window, "_start") as start,
+        ):
+            self.window._initialize_selected()
+            start.assert_called_once_with("init", [child])
 
     def test_startup_does_not_start_git_or_rebuild_for_every_saved_entry(self) -> None:
         parents = [self.path.parent / f"saved-{index}" for index in range(12)]
