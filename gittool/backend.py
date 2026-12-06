@@ -176,7 +176,12 @@ def inspect_repository(value: str | Path, *, fetch: bool = True) -> RepositorySt
     resolvable, because an unfetched tracking ref should not be mistaken
     for an unset branch configuration.
     """
-    path = normalize_repository(value)
+    path = Path(value).expanduser().resolve()
+    if not (path / ".git").is_file() and not (path / ".git").is_dir():
+        parent = submodule_gitlink_parent(path)
+        if parent is not None:
+            return uninitialized_submodule_state(path, parent)
+    path = normalize_repository(path)
     branch, upstream, dirty, ahead, behind = _read_local_status(path)
 
     if branch == "(detached)":
@@ -465,6 +470,8 @@ def pull_repository(
             )
 
         before = checked_state if checked_state is not None else inspect_repository(value, fetch=True)
+        if checked_state is not None and before.status == "Nicht initialisiert":
+            return PullOutcome(before, "Übersprungen", before.detail)
         if checked_state is not None and normalize_repository(value) != before.path:
             raise GitToolError("Repository-Pfad der Vorprüfung stimmt nicht überein.")
         if not before.can_pull:
@@ -495,11 +502,11 @@ def pull_repository(
 
 
 def discover_submodules(root: str | Path) -> list[tuple[Path, Path]]:
-    """Discover initialized Git submodules, preserving their direct parent.
+    """Read Gitlinks, including submodules that have not been initialized.
 
-    Git's index has mode 160000 for gitlinks, even if no .gitmodules exists.
-    A submodule is included only if its worktree is initialized and its own
-    repository root can be verified. Never execute submodule init/update.
+    An indexed Gitlink (mode 160000) is authoritative even when its directory
+    or .git metadata is not yet present. Recurse only into initialized
+    submodule worktrees. Never initialize or fetch during discovery.
     """
     root = normalize_repository(root)
     found: list[tuple[Path, Path]] = []
@@ -517,20 +524,104 @@ def discover_submodules(root: str | Path) -> list[tuple[Path, Path]]:
             candidate = (parent / relative).resolve()
             if candidate in visited or not candidate.is_relative_to(parent):
                 continue
-            if not candidate.is_dir() or not (
-                (candidate / ".git").is_file() or (candidate / ".git").is_dir()
-            ):
-                continue  # Uninitialized gitlink: do not clone or change disk contents.
+            visited.add(candidate)
+            found.append((candidate, parent))
+            marker = candidate / ".git"
+            if not candidate.is_dir() or not (marker.is_file() or marker.is_dir()):
+                continue  # Listed as uninitialized, with no side effects.
             try:
-                validated = normalize_repository(candidate)
-            except GitToolError:
-                continue
-            visited.add(validated)
-            found.append((validated, parent))
-            descend(validated)
+                normalize_repository(candidate)
+            except (GitToolError, OSError):
+                continue  # Keep the Gitlink visible but do not descend.
+            descend(candidate)
 
     descend(root)
     return found
+
+
+def is_submodule_gitlink(parent: str | Path, path: str | Path) -> bool:
+    """Check that the parent's index contains this exact stage-0 Gitlink."""
+    parent = normalize_repository(parent)
+    path = Path(path).expanduser().resolve()
+    if path == parent or not path.is_relative_to(parent):
+        return False
+    relative = path.relative_to(parent).as_posix()
+    result = _git(parent, "ls-files", "--stage", "-z", "--", relative)
+    for record in result.stdout.split("\0"):
+        if "\t" not in record:
+            continue
+        meta, entry = record.split("\t", 1)
+        fields = meta.split()
+        if entry == relative and len(fields) == 3 and fields[0] == "160000" and fields[2] == "0":
+            return True
+    return False
+
+
+def submodule_gitlink_parent(path: str | Path) -> Path | None:
+    """Find the nearest initialized containing repository with a Gitlink."""
+    path = Path(path).expanduser().resolve()
+    for parent in path.parents:
+        marker = parent / ".git"
+        if not (marker.is_file() or marker.is_dir()):
+            continue
+        try:
+            if is_submodule_gitlink(parent, path):
+                return parent
+        except (GitToolError, OSError):
+            pass
+        return None  # The nearest Git worktree did not declare this submodule.
+    return None
+
+
+def uninitialized_submodule_state(path: str | Path, parent: str | Path) -> RepositoryState:
+    path = Path(path).expanduser().resolve()
+    parent = Path(parent).expanduser().resolve()
+    return RepositoryState(
+        path=path, status="Nicht initialisiert",
+        detail=(
+            f"Gitlink in {parent} vorhanden, aber das Submodul hat noch "
+            "keinen initialisierten Git-Arbeitsbaum. "
+            "Über „Submodul initialisieren“ gezielt auschecken."
+        ),
+    )
+
+
+def initialize_submodule(path: str | Path) -> RepositoryState:
+    """Initialize one indexed submodule after explicit user confirmation.
+
+    Revalidate the Gitlink just before execution. Do not overwrite any local
+    non-empty directory, delete files or initialize unrelated submodules.
+    Synchronize its configured URL before updating the recorded index commit.
+    """
+    path = Path(path).expanduser().resolve()
+    parent = submodule_gitlink_parent(path)
+    if parent is None:
+        raise GitToolError(f"Kein gültiger Submodul-Gitlink für {path} gefunden.")
+    if not is_submodule_gitlink(parent, path):
+        raise GitToolError("Der Submodul-Gitlink wurde inzwischen geändert.")
+    marker = path / ".git"
+    if marker.is_file() or marker.is_dir():
+        try:
+            normalize_repository(path)
+        except (GitToolError, OSError) as exc:
+            raise GitToolError(
+                f"Git-Metadaten von {path} sind vorhanden, aber ungültig. "
+                "Keine automatische Reparatur oder Überschreibung."
+            ) from exc
+        return inspect_repository(path, fetch=False)
+    if path.exists():
+        if not path.is_dir() or any(path.iterdir()):
+            raise GitToolError(
+                f"Submodul-Verzeichnis {path} ist nicht leer. "
+                "Initialisierung zum Schutz lokaler Dateien abgebrochen."
+            )
+    relative = path.relative_to(parent).as_posix()
+    _git(parent, "submodule", "sync", "--", relative)
+    _git(
+        parent, "submodule", "update", "--init", "--", relative,
+        timeout=NETWORK_TIMEOUT,
+    )
+    return inspect_repository(path, fetch=False)
 
 
 def find_stale_submodule_entries(
@@ -538,17 +629,17 @@ def find_stale_submodule_entries(
     discovered: Iterable[tuple[Path, Path]],
     successfully_scanned_roots: Iterable[Path],
 ) -> list[Path]:
-    """Identify saved submodules that are no longer independent Git worktrees.
+    """Identify saved child entries with neither a Gitlink nor a valid worktree.
 
     Only act on children below a successfully scanned parent. Never remove a
     directory or change .gitmodules: this checks GitTool's cached list only.
     Valid standalone repositories are preserved even if no longer Gitlinks.
     """
-    initialized = {Path(child).resolve() for child, _ in discovered}
+    declared_gitlinks = {Path(child).resolve() for child, _ in discovered}
     roots = [Path(root).resolve() for root in successfully_scanned_roots]
     stale: list[Path] = []
     for path in dict.fromkeys(Path(child).resolve() for child in saved_children):
-        if path in initialized or not any(
+        if path in declared_gitlinks or not any(
             path != root and path.is_relative_to(root) for root in roots
         ):
             continue
