@@ -749,6 +749,7 @@ class GitToolApp(Adw.Application):
                 elif self.catalog.attach(child, parent):
                     changed += 1
             status_changed = False
+            reinitialized: list[Path] = []
             uninitialized: list[tuple[Path, Path]] = []
             for child, parent in discovered:
                 key = str(child)
@@ -757,6 +758,7 @@ class GitToolApp(Adw.Application):
                     uninitialized.append((child, parent))
                 elif self.states.get(key) and self.states[key].status == "Nicht initialisiert":
                     self.states.pop(key, None)
+                    reinitialized.append(child)
                     status_changed = True
             removed = self.catalog.prune_stale_submodules(stale)
             for path in removed:
@@ -775,6 +777,11 @@ class GitToolApp(Adw.Application):
             for child, parent in uninitialized:
                 state = uninitialized_submodule_state(child, parent)
                 self._set_status(child, state.status, state.detail, state)
+            for child in reinitialized:
+                # The worktree was initialized outside GitTool since the last
+                # startup; clear both the obsolete badge and its details.
+                state = RepositoryState(path=child)
+                self._set_status(child, state.status, "Noch nicht geprüft", state)
             self._refresh_initialize_button()
             if changed:
                 self._log(f"Submodule: {changed} neue/zugeordnete Einträge.")
